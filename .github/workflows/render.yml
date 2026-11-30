@@ -50,7 +50,7 @@ jobs:
           FPS: ${{ inputs.fps }}
           QUALITY: ${{ inputs.quality }}
         run: |
-          npx --yes hyperframes@0.8.4 browser ensure
+          npx --yes hyperframes@0.8.4 browser ensure || npx --yes hyperframes@0.8.4 doctor || true
           start=$(date +%s)
           npx --yes hyperframes@0.8.4 render . --fps "$FPS" --quality "$QUALITY" --workers auto -o ../final.mp4
           echo "RENDER_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
