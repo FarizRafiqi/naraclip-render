@@ -1,0 +1,71 @@
+name: render
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag that holds bundle.tar.gz
+        required: true
+      fps:
+        description: Frames per second
+        default: '30'
+      quality:
+        description: draft | standard | high
+        default: high
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+
+      - name: Install ffmpeg and fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core >/dev/null
+
+      - name: Download bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p project
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern bundle.tar.gz --dir .
+          tar -xzf bundle.tar.gz -C project
+          test -f project/index.html
+
+      - name: Render
+        working-directory: project
+        env:
+          FPS: ${{ inputs.fps }}
+          QUALITY: ${{ inputs.quality }}
+        run: |
+          npx --yes hyperframes@0.8.4 browser ensure
+          start=$(date +%s)
+          npx --yes hyperframes@0.8.4 render . --fps "$FPS" --quality "$QUALITY" --workers auto -o ../final.mp4
+          echo "RENDER_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
+
+      - name: Verify
+        run: |
+          ffmpeg -v error -i final.mp4 -f null -
+          ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,nb_frames:format=duration -of compact final.mp4 | tee probe.txt
+          echo "Rendered in ${RENDER_SECONDS}s" | tee -a probe.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: render-${{ inputs.tag }}
+          path: |
+            final.mp4
+            probe.txt
+          retention-days: 1
+          if-no-files-found: error
