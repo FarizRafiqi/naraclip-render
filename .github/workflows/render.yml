@@ -34,6 +34,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg fonts-dejavu-core >/dev/null
 
+      - name: Install HyperFrames CLI
+        env:
+          # onnxruntime-node (used for background removal) tries to fetch CUDA libs on install and fails on CPU runners
+          npm_config_onnxruntime_node_install_cuda: skip
+        run: |
+          npm i -g hyperframes@0.8.4
+          hyperframes --version
+          hyperframes browser ensure
+
       - name: Download bundle
         env:
           GH_TOKEN: ${{ github.token }}
@@ -50,9 +59,8 @@ jobs:
           FPS: ${{ inputs.fps }}
           QUALITY: ${{ inputs.quality }}
         run: |
-          npx --yes hyperframes@0.8.4 browser ensure || npx --yes hyperframes@0.8.4 doctor || true
           start=$(date +%s)
-          npx --yes hyperframes@0.8.4 render . --fps "$FPS" --quality "$QUALITY" --workers auto -o ../final.mp4
+          hyperframes render . --fps "$FPS" --quality "$QUALITY" --workers auto -o ../final.mp4
           echo "RENDER_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
 
       - name: Verify
