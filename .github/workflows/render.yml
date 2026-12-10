@@ -19,8 +19,8 @@ on:
         description: draft | standard | high
         default: high
       shards:
-        description: Parallel render jobs (1-12). ~6 is the sweet spot for a 30-60 s short.
-        default: '6'
+        description: Parallel render jobs (1-16). 10 suits a 30-60 s short.
+        default: '10'
       crf:
         description: Optional x264 post-encode CRF for a smaller file (e.g. 22). Empty keeps the raw render.
         default: ''
@@ -65,7 +65,7 @@ jobs:
           dur = Fraction(m.group(1))
           fps = Fraction(os.environ['FPS'])
           frames = round(dur * fps)
-          n = max(1, min(12, int(os.environ['SHARDS']), frames // 30 or 1))
+          n = max(1, min(16, int(os.environ['SHARDS']), frames // 30 or 1))
           cuts = [round(frames * k / n) for k in range(n + 1)]
           sec = lambda f: f'{float(Fraction(f) / fps):.6f}'
           shards = [{'i': k, 'start': sec(cuts[k]), 'end': sec(cuts[k + 1]), 'frames': cuts[k + 1] - cuts[k]} for k in range(n)]
@@ -92,10 +92,19 @@ jobs:
             ~/.npm-global
             ~/.cache/hyperframes
           key: hf-${{ env.HYPERFRAMES_VERSION }}-${{ runner.os }}
-      - name: Install ffmpeg and fonts
+      - name: Cache static ffmpeg
+        id: ffc
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ffmpeg-static
+          key: ffmpeg-static-7.0.2-amd64
+      - name: Install ffmpeg (static, cached; apt-get costs ~25 s per job)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core >/dev/null
+          d=~/.cache/ffmpeg-static
+          if [ ! -x "$d/ffmpeg" ]; then
+            mkdir -p "$d" && curl -fsSL https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz | tar -xJ -C "$d" --strip-components=1 --wildcards '*/ffmpeg' '*/ffprobe'
+          fi
+          echo "$d" >> "$GITHUB_PATH"
       - name: Install HyperFrames CLI
         env:
           npm_config_onnxruntime_node_install_cuda: skip
@@ -137,10 +146,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Install ffmpeg
+      - name: Cache static ffmpeg
+        id: ffc
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ffmpeg-static
+          key: ffmpeg-static-7.0.2-amd64
+      - name: Install ffmpeg (static, cached; apt-get costs ~25 s per job)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg >/dev/null
+          d=~/.cache/ffmpeg-static
+          if [ ! -x "$d/ffmpeg" ]; then
+            mkdir -p "$d" && curl -fsSL https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz | tar -xJ -C "$d" --strip-components=1 --wildcards '*/ffmpeg' '*/ffprobe'
+          fi
+          echo "$d" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
         with:
           pattern: shard-*
