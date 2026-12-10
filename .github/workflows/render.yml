@@ -102,7 +102,13 @@ jobs:
         run: |
           d=~/.cache/ffmpeg-static
           if [ ! -x "$d/ffmpeg" ]; then
-            mkdir -p "$d" && curl -fsSL https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz | tar -xJ -C "$d" --strip-components=1 --wildcards '*/ffmpeg' '*/ffprobe'
+            mkdir -p "$d"
+            # parallel shards hit the mirror at once: retry, then fall back to apt
+            if curl -fsSL --retry 4 --retry-all-errors --retry-delay 3 -o /tmp/ff.tar.xz https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz \
+               && tar -xJf /tmp/ff.tar.xz -C "$d" --strip-components=1 --wildcards '*/ffmpeg' '*/ffprobe'; then :; else
+              sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+              ln -sf "$(command -v ffmpeg)" "$d/ffmpeg"; ln -sf "$(command -v ffprobe)" "$d/ffprobe"
+            fi
           fi
           echo "$d" >> "$GITHUB_PATH"
       - name: Install HyperFrames CLI
@@ -156,7 +162,13 @@ jobs:
         run: |
           d=~/.cache/ffmpeg-static
           if [ ! -x "$d/ffmpeg" ]; then
-            mkdir -p "$d" && curl -fsSL https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz | tar -xJ -C "$d" --strip-components=1 --wildcards '*/ffmpeg' '*/ffprobe'
+            mkdir -p "$d"
+            # parallel shards hit the mirror at once: retry, then fall back to apt
+            if curl -fsSL --retry 4 --retry-all-errors --retry-delay 3 -o /tmp/ff.tar.xz https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz \
+               && tar -xJf /tmp/ff.tar.xz -C "$d" --strip-components=1 --wildcards '*/ffmpeg' '*/ffprobe'; then :; else
+              sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+              ln -sf "$(command -v ffmpeg)" "$d/ffmpeg"; ln -sf "$(command -v ffprobe)" "$d/ffprobe"
+            fi
           fi
           echo "$d" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
