@@ -50,7 +50,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern bundle.tar.gz --dir .
-          mkdir project && tar -xzf bundle.tar.gz -C project index.html
+          mkdir project && tar -xzf bundle.tar.gz -C project && test -f project/index.html
       - name: Plan shards on frame boundaries
         id: plan
         env:
