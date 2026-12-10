@@ -1,5 +1,11 @@
 name: render
 
+# Sharded render farm for NaraClip (public repo -> free Actions minutes).
+# The bundle (index.html + referenced assets only) lives in a TEMPORARY release created by
+# packages/hyperframes/tools/render-offload.mjs in the naraclip repo, which also deletes it afterwards.
+# prepare -> N parallel `hyperframes render --start/--end` shards -> assemble (video stream-copy concat,
+# audio concat-filter so segment seams have no AAC priming gaps) -> verify frame count -> artifact.
+
 on:
   workflow_dispatch:
     inputs:
@@ -12,6 +18,9 @@ on:
       quality:
         description: draft | standard | high
         default: high
+      shards:
+        description: Parallel render jobs (1-12). ~6 is the sweet spot for a 30-60 s short.
+        default: '6'
       crf:
         description: Optional x264 post-encode CRF for a smaller file (e.g. 22). Empty keeps the raw render.
         default: ''
@@ -23,65 +32,147 @@ concurrency:
   group: render-${{ inputs.tag }}
   cancel-in-progress: false
 
+env:
+  HYPERFRAMES_VERSION: 0.10.29
+  NODE_VERSION: 24.16.0
+
 jobs:
-  render:
+  prepare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      frames: ${{ steps.plan.outputs.frames }}
     steps:
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.16.0'
-
-      - name: Install ffmpeg and fonts
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core >/dev/null
-
-      - name: Install HyperFrames CLI
-        env:
-          # onnxruntime-node (used for background removal) tries to fetch CUDA libs on install and fails on CPU runners
-          npm_config_onnxruntime_node_install_cuda: skip
-        run: |
-          npm i -g hyperframes@0.8.4
-          hyperframes --version
-          hyperframes browser ensure
-
       - name: Download bundle
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
-          mkdir -p project
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern bundle.tar.gz --dir .
-          tar -xzf bundle.tar.gz -C project
-          test -f project/index.html
+          mkdir project && tar -xzf bundle.tar.gz -C project index.html
+      - name: Plan shards on frame boundaries
+        id: plan
+        env:
+          FPS: ${{ inputs.fps }}
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re
+          from fractions import Fraction
+          html = open('project/index.html', encoding='utf-8').read()
+          m = re.search(r'data-composition-id="[^"]*"[^>]*?data-duration="([\d.]+)"', html) or re.search(r'data-duration="([\d.]+)"', html)
+          dur = Fraction(m.group(1))
+          fps = Fraction(os.environ['FPS'])
+          frames = round(dur * fps)
+          n = max(1, min(12, int(os.environ['SHARDS']), frames // 30 or 1))
+          cuts = [round(frames * k / n) for k in range(n + 1)]
+          sec = lambda f: f'{float(Fraction(f) / fps):.6f}'
+          shards = [{'i': k, 'start': sec(cuts[k]), 'end': sec(cuts[k + 1]), 'frames': cuts[k + 1] - cuts[k]} for k in range(n)]
+          print('matrix=' + json.dumps({'include': shards}))
+          print(f'frames={frames}')
+          PY
+          cat "$GITHUB_OUTPUT"
 
-      - name: Render
+  render:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Cache HyperFrames CLI and browser
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm-global
+            ~/.cache/hyperframes
+          key: hf-${{ env.HYPERFRAMES_VERSION }}-${{ runner.os }}
+      - name: Install ffmpeg and fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core >/dev/null
+      - name: Install HyperFrames CLI
+        env:
+          npm_config_onnxruntime_node_install_cuda: skip
+        run: |
+          npm config set prefix ~/.npm-global
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.npm-global/bin:$PATH"
+          hyperframes --version 2>/dev/null | grep -q "$HYPERFRAMES_VERSION" || npm i -g "hyperframes@$HYPERFRAMES_VERSION"
+          hyperframes browser ensure
+      - name: Download bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern bundle.tar.gz --dir .
+          mkdir -p project && tar -xzf bundle.tar.gz -C project
+      - name: Render shard ${{ matrix.i }} (${{ matrix.start }}s - ${{ matrix.end }}s)
         working-directory: project
         env:
           FPS: ${{ inputs.fps }}
           QUALITY: ${{ inputs.quality }}
+          START: ${{ matrix.start }}
+          END: ${{ matrix.end }}
+          I: ${{ matrix.i }}
         run: |
-          start=$(date +%s)
-          hyperframes render . --fps "$FPS" --quality "$QUALITY" --workers auto -o ../final.mp4
-          echo "RENDER_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
+          s=$(date +%s)
+          hyperframes render . --fps "$FPS" --quality "$QUALITY" --workers auto --start "$START" --end "$END" -o "../shard-$(printf %02d "$I").mp4"
+          echo "shard $I rendered in $(( $(date +%s) - s ))s"
+          ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "../shard-$(printf %02d "$I").mp4"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.i }}
+          path: shard-*.mp4
+          retention-days: 1
+          if-no-files-found: error
 
+  assemble:
+    needs: [prepare, render]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg >/dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          merge-multiple: true
+      - name: Concatenate
+        run: |
+          ls shard-*.mp4 | sort > order.txt
+          sed "s/^/file '/; s/$/'/" order.txt > list.txt
+          n=$(wc -l < order.txt)
+          # video: bit-exact stream copy (every shard starts on a keyframe)
+          ffmpeg -v error -y -f concat -safe 0 -i list.txt -map 0:v:0 -c copy video.mp4
+          # audio: decode + concat filter (drops per-segment AAC priming so seams are click-free)
+          inputs=""; maps=""
+          i=0; while read -r f; do inputs="$inputs -i $f"; maps="$maps[$i:a:0]"; i=$((i+1)); done < order.txt
+          ffmpeg -v error -y $inputs -filter_complex "${maps}concat=n=${n}:v=0:a=1[a]" -map "[a]" -c:a aac -b:a 192k audio.m4a
+          ffmpeg -v error -y -i video.mp4 -i audio.m4a -map 0:v:0 -map 1:a:0 -c copy -shortest -movflags +faststart final.mp4
       - name: Compress (optional post-encode)
         if: ${{ inputs.crf != '' }}
         env:
           CRF: ${{ inputs.crf }}
         run: |
-          ls -l final.mp4
           ffmpeg -v error -y -i final.mp4 -c:v libx264 -preset slow -tune animation -crf "$CRF" -pix_fmt yuv420p -c:a copy -movflags +faststart final.small.mp4
           mv final.small.mp4 final.mp4
-          ls -l final.mp4
-
       - name: Verify
+        env:
+          FRAMES: ${{ needs.prepare.outputs.frames }}
         run: |
           ffmpeg -v error -i final.mp4 -f null -
-          ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,nb_frames,bit_rate:format=duration,size -of compact final.mp4 | tee probe.txt
-          echo "Rendered in ${RENDER_SECONDS}s" | tee -a probe.txt
-
+          got=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 final.mp4)
+          ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,bit_rate:format=duration,size -of compact final.mp4 | tee probe.txt
+          echo "frames: $got (expected $FRAMES)" | tee -a probe.txt
+          [ "$got" = "$FRAMES" ] || { echo "::error::frame count mismatch $got != $FRAMES"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: render-${{ inputs.tag }}
