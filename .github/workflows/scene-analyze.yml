@@ -1,0 +1,99 @@
+name: Scene 2.5D Geometry Analyze
+
+# Batch Depth Anything V2 + DSINE surface normal analysis on FarizRafiqi/naraclip-render (4 core / 16 GB RAM, free public runner).
+# Dispatched by: node packages/hyperframes/tools/scene/scene-offload.mjs <slug> [--only bg1,bg2] [--debug]
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Prerelease tag in this repo whose inputs.zip holds analyze_scene.py + images/'
+        required: true
+        type: string
+      grid_w:
+        description: 'Downsampled grid width (default 64)'
+        required: false
+        default: '64'
+        type: string
+      max_size:
+        description: 'Max inference dimension in pixels'
+        required: false
+        default: '1024'
+        type: string
+      debug:
+        description: 'Generate .scene_debug.jpg previews'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      HF_HOME: ${{ github.workspace }}/.cache/huggingface
+      TORCH_HOME: ${{ github.workspace }}/.cache/torch
+      GRID_W: ${{ inputs.grid_w }}
+      MAX_SIZE: ${{ inputs.max_size }}
+      DEBUG_PREVIEW: ${{ inputs.debug }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache model weights (Depth Anything V2 + DSINE)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/.cache/huggingface
+            ${{ github.workspace }}/.cache/torch
+          key: scene-25d-models-v1
+
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install transformers pillow numpy geffnet
+
+      - name: Download and extract bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/scene-work /tmp/scene-out /tmp/scene-dl
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern 'inputs.zip' --dir /tmp/scene-dl
+          python - <<'PY'
+          import os, zipfile
+          from pathlib import Path
+
+          work = Path('/tmp/scene-work').resolve()
+          arc = Path('/tmp/scene-dl/inputs.zip')
+          with zipfile.ZipFile(arc) as zf:
+              for m in zf.infolist():
+                  target = (work / m.filename).resolve()
+                  if not str(target).startswith(str(work) + os.sep):
+                      raise SystemExit(f'unsafe path in archive: {m.filename}')
+              zf.extractall(work)
+          in_dir = work / 'images'
+          n = sum(1 for p in in_dir.rglob('*') if p.is_file()) if in_dir.exists() else 0
+          if not n or not (work / 'analyze_scene.py').is_file():
+              raise SystemExit('invalid bundle: missing analyze_scene.py or images/')
+          print(f'{n} background images ready')
+          PY
+
+      - name: Run 2.5D scene analyzer
+        run: |
+          args=(--input-dir /tmp/scene-work/images --output-dir /tmp/scene-out --grid-w "$GRID_W" --max-size "$MAX_SIZE")
+          [ "$DEBUG_PREVIEW" = "true" ] && args+=(--debug)
+          python /tmp/scene-work/analyze_scene.py "${args[@]}"
+
+      - name: Upload scene JSON artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: scene-25d-${{ github.run_id }}
+          path: /tmp/scene-out
+          retention-days: 7
